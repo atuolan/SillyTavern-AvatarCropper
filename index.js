@@ -1,6 +1,6 @@
 import { extension_settings } from '../../../extensions.js';
 import { saveSettingsDebounced, getRequestHeaders } from '../../../../script.js';
-import { callGenericPopup, POPUP_TYPE, POPUP_RESULT } from '../../../popup.js';
+import { callGenericPopup, Popup, POPUP_TYPE, POPUP_RESULT } from '../../../popup.js';
 
 // 清理旧版本的Base64体积庞大缓存
 if (extension_settings.altAvatars) delete extension_settings.altAvatars;
@@ -67,32 +67,68 @@ function getBinding(theme, avatarId) {
     return extension_settings.avatarThemeBindings?.[theme]?.[avatarId] || null;
 }
 
-// 记录当前真正有效的文件名（过滤掉临时 blob 路径）
-let lastValidAvatarId = null;
-setInterval(() => {
-    const previewImg = document.getElementById('avatar_load_preview');
-    if (previewImg) {
-        const src = previewImg.getAttribute('src');
-        if (src && !src.startsWith('blob:') && !src.startsWith('data:')) {
-            lastValidAvatarId = getAvatarIdFromSrc(src);
+// ======================== 文件名 & CSS 工具 ========================
+
+// 文件名只保留各国文字、数字、下划线和连字号，避免 # % 等字符弄坏图片网址
+function safeFilePart(text, fallback, maxLength = 32) {
+    const cleaned = String(text ?? '').normalize('NFC').replace(/[^\p{L}\p{M}\p{N}_-]/gu, '');
+    return Array.from(cleaned).slice(0, maxLength).join('') || fallback;
+}
+
+// 短哈希，让清洗后同名的头像各自拿到不同的剪裁文件
+function shortHash(text) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0).toString(36);
+}
+
+// 放进 CSS 双引号字符串之前转义
+function cssString(value) {
+    return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ');
+}
+
+// 只匹配完整的文件名：?file=Alice.png 或 /Alice.png 结尾，不会误中 BobAlice.png
+function buildAvatarSelectors(avatarId) {
+    const selectors = [];
+    for (const form of new Set([avatarId, encodeURIComponent(avatarId)])) {
+        const value = cssString(form);
+        for (const scope of ['.avatar img', '#avatar_load_preview', '.zoomed_avatar img']) {
+            selectors.push(
+                `${scope}[src$="=${value}"]`,
+                `${scope}[src*="=${value}&"]`,
+                `${scope}[src$="/${value}"]`,
+                `${scope}[src*="/${value}?"]`,
+            );
         }
     }
-}, 500);
+    return selectors.join(',\n');
+}
 
 // ======================== 后端文件操作 ========================
 
+// 酒馆后端允许的图片扩展名
+const UPLOAD_FORMATS = { png: 'png', jpeg: 'jpg', jpg: 'jpg', webp: 'webp', gif: 'gif', bmp: 'bmp' };
+
+// 按 data URL 的实际类型决定扩展名（剪裁结果是 JPEG，不能存成 .png）
+function toUploadPayload(base64Data) {
+    const match = /^data:image\/([\w.+-]+);base64,/i.exec(base64Data);
+    const format = (match && UPLOAD_FORMATS[match[1].toLowerCase()]) || 'png';
+    return { image: base64Data.replace(/^data:[^;,]*;base64,/, ''), format };
+}
+
 async function uploadToBackend(base64Data, prefix = "image") {
-    const b64 = base64Data.replace(/^data:image\/\w+;base64,/, '');
     const randomSuffix = Math.random().toString(36).substring(2, 8);
     const filename = `${prefix}_${randomSuffix}`;
-    
+
     const requestBody = {
-        image: b64,
-        format: 'png',
+        ...toUploadPayload(base64Data),
         ch_name: '', // 保存至默认的 user/images 实体文件夹中
         filename: filename
     };
-    
+
     try {
         const response = await fetch('/api/images/upload', {
             method: 'POST',
@@ -101,7 +137,7 @@ async function uploadToBackend(base64Data, prefix = "image") {
         });
         if (response.ok) {
             const data = await response.json();
-            return data.path; 
+            return data.path;
         }
     } catch(e) {
         console.error('Upload to backend failed', e);
@@ -110,11 +146,9 @@ async function uploadToBackend(base64Data, prefix = "image") {
 }
 
 async function uploadToBackendExact(base64Data, exactFilename) {
-    const b64 = base64Data.replace(/^data:image\/\w+;base64,/, '');
     const requestBody = {
-        image: b64,
-        format: 'png',
-        ch_name: '', 
+        ...toUploadPayload(base64Data),
+        ch_name: '',
         filename: exactFilename
     };
     try {
@@ -202,7 +236,7 @@ function applyAvatarCss() {
     const theme = getCurrentTheme();
     const bindings = extension_settings.avatarThemeBindings?.[theme] || {};
     const crops = extension_settings.avatarThemeCrops?.[theme] || {};
-    let cssString = '';
+    let cssText = '';
     
     const activeImages = {};
     const allAvatarIds = new Set([...Object.keys(bindings), ...Object.keys(crops)]);
@@ -223,17 +257,10 @@ function applyAvatarCss() {
     
     for (const [avatarId, imagePath] of Object.entries(activeImages)) {
         if (!imagePath) continue;
-        const escapedId = avatarId.replace(/"/g, '\\"');
-        const encodedId = encodeURIComponent(avatarId).replace(/"/g, '\\"');
-        
-        cssString += `
-            .avatar img[src*="${escapedId}"],
-            .avatar img[src*="${encodedId}"],
-            #avatar_load_preview[src*="${escapedId}"],
-            #avatar_load_preview[src*="${encodedId}"],
-            .zoomed_avatar img[src*="${escapedId}"],
-            .zoomed_avatar img[src*="${encodedId}"] {
-                content: url("${imagePath}") !important;
+
+        cssText += `
+            ${buildAvatarSelectors(avatarId)} {
+                content: url("${cssString(imagePath)}") !important;
                 object-fit: cover !important;
             }
         `;
@@ -244,7 +271,7 @@ function applyAvatarCss() {
         styleTag.id = 'st-avatar-bindings-style';
         document.head.appendChild(styleTag);
     }
-    styleTag.textContent = cssString;
+    styleTag.textContent = cssText;
 }
 
 function updatePluginState() {
@@ -335,7 +362,7 @@ async function openGallery(isUser, avatarId, originalSrc, zoomedDiv) {
     let isDeleteMode = false;
     let itemsToDelete = new Set();
     
-    const avatarNamePrefix = avatarId.split('.')[0].replace(/^\d{13,}-/, '');
+    const avatarNamePrefix = safeFilePart(avatarId.split('.')[0].replace(/^\d{13,}-/, ''), 'image');
 
     setTimeout(() => {
         const grid = document.getElementById('grid-alt-avatars');
@@ -559,27 +586,27 @@ async function triggerNativeCropPopup(imgSrc, avatarId, isUser, zoomedDiv) {
         return;
     }
 
-    const cropPromise = callGenericPopup('', POPUP_TYPE.CROP, '', { cropAspect: 0, cropImage: base64Original });
+    // \u76f4\u63a5\u6301\u6709\u5f39\u7a97\u5b9e\u4f8b\uff0c\u88c1\u526a\u6846\u5efa\u597d\uff08ready\uff09\u540e\u6539\u4e3a\u62d6\u52a8\u56fe\u7247\u3001\u6eda\u8f6e\u7f29\u653e\u653e\u6162
+    const cropPopup = new Popup('', POPUP_TYPE.CROP, '', { cropAspect: 0, cropImage: base64Original });
+    const cropImage = cropPopup.cropImage;
+    const tuneCropper = () => {
+        const cropper = cropImage?.cropper;
+        if (!cropper?.ready) return false;
+        cropper.setDragMode('move');
+        cropper.options.wheelZoomRatio = 0.05;
+        return true;
+    };
+    if (cropImage && !tuneCropper()) cropImage.addEventListener('ready', tuneCropper, { once: true });
 
-    setTimeout(() => {
-        const cropperImg = document.querySelector('#dialogue_popup .cropper-hidden');
-        if (cropperImg && cropperImg.cropper) {
-            const cropper = cropperImg.cropper;
-            cropper.setDragMode('move');
-            cropper.options.wheelZoomRatio = 0.05;
-        }
-    }, 150);
-
-    const croppedImageBase64 = await cropPromise;
+    const croppedImageBase64 = await cropPopup.show();
 
     if (croppedImageBase64) {
         let cleanSrc = sourcePath.split('?')[0];
         let filenameWithExt = cleanSrc.split('/').pop();
-        let baseImageName = decodeURIComponent(filenameWithExt).replace(/\.[^/.]+$/, "");
-        
-        baseImageName = baseImageName.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5\-]/g, '');
-        const safeThemeName = theme.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5\-]/g, '');
-        const exactFilename = `${baseImageName}_${safeThemeName}_1`;
+        const baseImageName = safeFilePart(decodeURIComponent(filenameWithExt).replace(/\.[^/.]+$/, ""), 'avatar');
+        const safeThemeName = safeFilePart(theme, 'theme', 24);
+        // \u54c8\u5e0c\u6309 \u4e3b\u9898+\u5934\u50cf+\u5e95\u56fe \u8ba1\u7b97\uff1a\u540c\u4e00\u4e2a\u526a\u88c1\u4f4d\u91cd\u590d\u526a\u88c1\u6cbf\u7528\u540c\u540d\u6587\u4ef6\uff0c\u4e0d\u540c\u5934\u50cf\u4e0d\u4f1a\u649e\u540d
+        const exactFilename = `${baseImageName}_${safeThemeName}_${shortHash(`${theme}\n${avatarId}\n${baseImageKey}`)}`;
 
         if (!extension_settings.avatarThemeCrops) extension_settings.avatarThemeCrops = {};
         if (!extension_settings.avatarThemeCrops[theme]) extension_settings.avatarThemeCrops[theme] = {};
@@ -695,42 +722,51 @@ function injectControlBarButtons(zoomedDiv) {
 
 let lastTheme = getCurrentTheme();
 
+// 主题切换保留轮询：/theme 指令和删除主题都会直接改主题，不触发 #themes 的 change 事件
 setInterval(() => {
     const currentTheme = getCurrentTheme();
     if (currentTheme !== lastTheme) {
         lastTheme = currentTheme;
-        applyAvatarCss(); 
+        applyAvatarCss();
     }
 }, 1000);
 
-// 创建设置界面的控制开关 UI
-setInterval(() => {
-    try {
-        const targetContainer = document.querySelector("#UI-Theme-Block > div.flex-container.flexFlowColumn.flexNoGap > div.flex-container.flexFlowColumn");
-        if (targetContainer && !document.getElementById('st-avatar-features-toggle-container')) {
-            const container = document.createElement('div');
-            container.id = 'st-avatar-features-toggle-container';
-            container.className = 'flex-container alignItemsBaseline';
-            const isVisible = !!extension_settings.avatarGalleryBtnVisible;
-            container.innerHTML = `
-                <span data-i18n="Avatar Gallery Management">头像图库管理：</span>
-                <select id="st-avatar-crop-select" class="widthNatural flex1 margin0 text_pole" title="选择是否在聊天消息右上角显示快捷图库按钮">
-                    <option value="false" ${!isVisible ? 'selected' : ''}>隐藏按钮</option>
-                    <option value="true" ${isVisible ? 'selected' : ''}>显示按钮</option>
-                </select>
-            `;
-            targetContainer.appendChild(container);
-            document.getElementById('st-avatar-crop-select').addEventListener('change', (e) => {
-                extension_settings.avatarGalleryBtnVisible = (e.target.value === 'true');
-                saveSettingsDebounced();
-                updatePluginState();
-            });
-        }
-    } catch (e) { }
-}, 1000);
+// 创建设置界面的控制开关 UI；成功返回 true
+function injectSettingsToggle() {
+    if (document.getElementById('st-avatar-features-toggle-container')) return true;
+    const targetContainer = document.querySelector("#UI-Theme-Block > div.flex-container.flexFlowColumn.flexNoGap > div.flex-container.flexFlowColumn");
+    if (!targetContainer) return false;
+
+    const container = document.createElement('div');
+    container.id = 'st-avatar-features-toggle-container';
+    container.className = 'flex-container alignItemsBaseline';
+    const isVisible = !!extension_settings.avatarGalleryBtnVisible;
+    container.innerHTML = `
+        <span data-i18n="Avatar Gallery Management">头像图库管理：</span>
+        <select id="st-avatar-crop-select" class="widthNatural flex1 margin0 text_pole" title="选择是否在聊天消息右上角显示快捷图库按钮">
+            <option value="false" ${!isVisible ? 'selected' : ''}>隐藏按钮</option>
+            <option value="true" ${isVisible ? 'selected' : ''}>显示按钮</option>
+        </select>
+    `;
+    targetContainer.appendChild(container);
+    document.getElementById('st-avatar-crop-select').addEventListener('change', (e) => {
+        extension_settings.avatarGalleryBtnVisible = (e.target.value === 'true');
+        saveSettingsDebounced();
+        updatePluginState();
+    });
+    return true;
+}
 
 jQuery(async () => {
     updatePluginState();
+
+    // 设置面板是静态的，注入一次即可；万一还没渲染就最多重试 30 秒
+    if (!injectSettingsToggle()) {
+        let tries = 0;
+        const injectTimer = setInterval(() => {
+            if (injectSettingsToggle() || ++tries >= 30) clearInterval(injectTimer);
+        }, 1000);
+    }
 
     // 采用 jQuery 全局事件委托机制绑定图库快捷键的点击事件，彻底无视 ST 频繁重绘销毁 DOM 的行为
     $(document).on('click', '.st-trigger-zoom-btn', function(e) {
@@ -746,18 +782,23 @@ jQuery(async () => {
     });
     
     // 监听原生上传动作，做配置继承清洗
-    document.body.addEventListener('change', (e) => {
+    // 用捕获阶段：这时酒馆自己的 change 处理器还没跑，预览图仍是换图之前那张，不必再常驻轮询记录
+    document.addEventListener('change', (e) => {
         if (e.target && e.target.tagName === 'INPUT' && e.target.type === 'file') {
             const id = e.target.id;
             if (['add_avatar_button', 'character_replace_file', 'avatar_upload_file', 'group_avatar_button'].includes(id)) {
-                let oldAvatarId = lastValidAvatarId;
+                let oldAvatarId = null;
                 const previewImg = document.getElementById('avatar_load_preview') || document.querySelector('#group_avatar_preview .avatar img');
-                
+
                 if (previewImg) {
                     const src = previewImg.getAttribute('src');
                     if (src && !src.startsWith('blob:') && !src.startsWith('data:')) {
                         oldAvatarId = getAvatarIdFromSrc(src);
                     }
+                }
+                // 预览已是临时图（刚换过一次）时，改读角色编辑表单里记着的头像文件名
+                if (!oldAvatarId && (id === 'add_avatar_button' || id === 'character_replace_file')) {
+                    oldAvatarId = document.getElementById('avatar_url_pole')?.value || null;
                 }
 
                 if (oldAvatarId && oldAvatarId !== 'thumbnail') {
@@ -805,7 +846,7 @@ jQuery(async () => {
                 }
             }
         }
-    });
+    }, true);
 
     console.log('[Avatar Gallery & Cropper] Successfully Loaded.');
 
