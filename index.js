@@ -3,7 +3,7 @@ import { saveSettingsDebounced, getRequestHeaders } from '../../../../script.js'
 import { callGenericPopup, Popup, POPUP_TYPE, POPUP_RESULT } from '../../../popup.js';
 import { user_avatar } from '../../../personas.js';
 
-const EXTENSION_VERSION = '1.1.0';
+const EXTENSION_VERSION = '1.1.1';
 
 // 清理旧版本的Base64体积庞大缓存
 if (extension_settings.altAvatars) delete extension_settings.altAvatars;
@@ -135,8 +135,9 @@ function resolveAvatar(img) {
     }
 
     const mesEl = img.closest('.mes[mesid]');
-    if (mesEl) {
-        const mes = ctx?.chat?.[Number(mesEl.getAttribute('mesid'))];
+    const mesid = mesEl?.getAttribute('mesid');
+    if (mesid) {
+        const mes = ctx?.chat?.[Number(mesid)];
         if (mes) return resolveFromMessage(mes, ctx);
     }
 
@@ -324,6 +325,8 @@ function getDisplayPath(avatarId, theme = getCurrentTheme()) {
 
 // 覆盖写在元素自己的 style 上并加 !important：主题或角色卡用再高优先级的 CSS 规则也压不过它
 function applyAvatarOverride(img) {
+    // 酒馆的模板（新消息都从 #message_template 复制）不能动，否则覆盖会被复制进每条新消息
+    if (img.closest('.template_element')) return;
     const identity = resolveAvatar(img);
     const displayPath = identity ? getDisplayPath(identity.avatarId) : null;
 
@@ -341,6 +344,26 @@ function applyAvatarOverride(img) {
         img.style.removeProperty('content');
         img.style.removeProperty('object-fit');
         delete img.dataset.acrApplied;
+    }
+}
+
+// 角色卡脚本、美化在新楼层渲染后改写头像的 style 会把覆盖冲掉：发现被改就抢回来。
+// 对方若也在抢同一个属性，每张图 2 秒内最多抢 20 次，避免两边无限来回卡住页面
+const REAPPLY_WINDOW_MS = 2000;
+const REAPPLY_LIMIT = 20;
+const reapplyTimes = new WeakMap();
+
+function reapplyAfterStyleChange(img) {
+    const now = Date.now();
+    const recent = (reapplyTimes.get(img) || []).filter((t) => now - t < REAPPLY_WINDOW_MS);
+    if (recent.length >= REAPPLY_LIMIT) return;
+    const before = `${img.style.getPropertyValue('content')}|${img.style.getPropertyPriority('content')}`;
+    applyAvatarOverride(img);
+    const after = `${img.style.getPropertyValue('content')}|${img.style.getPropertyPriority('content')}`;
+    if (before !== after) {
+        recent.push(now);
+        reapplyTimes.set(img, recent);
+        img.dataset.acrReapplied = String(Number(img.dataset.acrReapplied || 0) + 1);
     }
 }
 
@@ -804,6 +827,7 @@ async function collectDiagnostics(zoomedDiv) {
             inlineStyle: shortenDataUrls(sourceImg.getAttribute('style')),
             computedContent: shortenDataUrls(imgStyle.content),
             display: `${imgStyle.display} / ${imgStyle.visibility} / opacity ${imgStyle.opacity}`,
+            reapplied: Number(sourceImg.dataset.acrReapplied || 0),
             size: `${sourceImg.clientWidth}x${sourceImg.clientHeight}`,
         } : null,
         avatarBackground: avatarEl ? shortenDataUrls(getComputedStyle(avatarEl).backgroundImage) : null,
@@ -1076,10 +1100,13 @@ jQuery(async () => {
 
     const observer = new MutationObserver((mutations) => {
         mutations.forEach((mutation) => {
-            // 头像 src 被改（换图、懒加载、角色卡脚本）：重新判断并套用
+            // 头像 src 被改（换图、懒加载、角色卡脚本）：重新判断并套用；style 被改：把覆盖抢回来
             if (mutation.type === 'attributes') {
                 const target = mutation.target;
-                if (target instanceof HTMLImageElement && target.matches(AVATAR_IMG_SELECTOR)) applyAvatarOverride(target);
+                if (target instanceof HTMLImageElement && target.matches(AVATAR_IMG_SELECTOR)) {
+                    if (mutation.attributeName === 'style') reapplyAfterStyleChange(target);
+                    else applyAvatarOverride(target);
+                }
                 return;
             }
 
@@ -1106,5 +1133,5 @@ jQuery(async () => {
             });
         });
     });
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'style'] });
 });
