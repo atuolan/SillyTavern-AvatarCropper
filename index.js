@@ -1,6 +1,9 @@
 import { extension_settings } from '../../../extensions.js';
 import { saveSettingsDebounced, getRequestHeaders } from '../../../../script.js';
 import { callGenericPopup, Popup, POPUP_TYPE, POPUP_RESULT } from '../../../popup.js';
+import { user_avatar } from '../../../personas.js';
+
+const EXTENSION_VERSION = '1.1.0';
 
 // 清理旧版本的Base64体积庞大缓存
 if (extension_settings.altAvatars) delete extension_settings.altAvatars;
@@ -36,26 +39,120 @@ if (extension_settings.avatarThemeCrops) {
     }
 }
 
-function getAvatarIdFromSrc(src) {
-    try {
-        const urlObj = new URL(src, window.location.origin);
-        const fileParam = urlObj.searchParams.get('file') || urlObj.searchParams.get('avatar');
-        if (fileParam) return decodeURIComponent(fileParam);
-        
-        const parts = urlObj.pathname.split('/');
-        let filename = parts[parts.length - 1];
-        return decodeURIComponent(filename);
-    } catch (e) {
-        let cleanSrc = src.split('?')[0];
-        const parts = cleanSrc.split('/');
-        return decodeURIComponent(parts[parts.length - 1]);
-    }
+// ======================== 头像身份识别 ========================
+// 头像属于哪个角色 / persona，一律从酒馆的数据里取，不再从图片网址猜。
+// 角色卡脚本、美化主题可以把头像 src 改成任意网址（例如结尾是 =4 的图床链接），
+// 照网址猜会得到错误的文件名，绑定也就永远对不上聊天里的头像。
+
+function getStContext() {
+    return globalThis.SillyTavern?.getContext?.() ?? null;
 }
 
-function isUserAvatar(src) {
-    if (!src) return false;
-    const cleanSrc = decodeURIComponent(src);
-    return cleanSrc.includes('User Avatars') || cleanSrc.includes('user/images') || cleanSrc.includes('User%20Avatars');
+function isKnownCharacterAvatar(avatarId) {
+    return !!getStContext()?.characters?.some((c) => c?.avatar === avatarId);
+}
+
+/**
+ * 只认酒馆自己的头像网址格式：/thumbnail?type=avatar|persona&file=…、/characters/…、User Avatars/…
+ * validate 为 true 时，/characters/ 形式必须是现存角色的头像文件（酒馆放大头像时可能拼出 /characters/4 这种错路径）
+ */
+function parseAvatarUrl(src, { validate = false } = {}) {
+    if (typeof src !== 'string' || !src || src.startsWith('data:') || src.startsWith('blob:')) return null;
+    let url;
+    try {
+        url = new URL(src, window.location.href);
+    } catch {
+        return null;
+    }
+    if (url.origin !== window.location.origin) return null;
+
+    if (url.pathname === '/thumbnail') {
+        const type = url.searchParams.get('type');
+        const file = url.searchParams.get('file');
+        if (!file || (type !== 'avatar' && type !== 'persona')) return null;
+        return { avatarId: file, isUser: type === 'persona' };
+    }
+
+    let path;
+    try {
+        path = decodeURIComponent(url.pathname);
+    } catch {
+        return null;
+    }
+    const charMatch = /^\/characters\/([^/]+)$/.exec(path);
+    if (charMatch) {
+        if (validate && !isKnownCharacterAvatar(charMatch[1])) return null;
+        return { avatarId: charMatch[1], isUser: false };
+    }
+    const userMatch = /^\/User Avatars\/([^/]+)$/.exec(path);
+    if (userMatch) return { avatarId: userMatch[1], isUser: true };
+    return null;
+}
+
+// 按聊天记录里的这条消息判断头像归属，规则与酒馆 updateMessageElement 一致
+function resolveFromMessage(mes, ctx) {
+    if (!mes) return null;
+    if (mes.is_user) {
+        const fromForce = parseAvatarUrl(mes.force_avatar);
+        if (fromForce?.isUser) return { avatarId: fromForce.avatarId, isUser: true, via: 'message.force_avatar' };
+        return user_avatar ? { avatarId: user_avatar, isUser: true, via: 'user_avatar' } : null;
+    }
+    if (typeof mes.original_avatar === 'string' && mes.original_avatar && mes.original_avatar !== 'none') {
+        return { avatarId: mes.original_avatar, isUser: false, via: 'message.original_avatar' };
+    }
+    const fromForce = parseAvatarUrl(mes.force_avatar, { validate: true });
+    if (fromForce && !fromForce.isUser) return { avatarId: fromForce.avatarId, isUser: false, via: 'message.force_avatar' };
+    if (mes.is_system) return null;
+    if (ctx?.groupId == null) {
+        const character = ctx?.characters?.[ctx.characterId];
+        if (character?.avatar && character.avatar !== 'none') {
+            return { avatarId: character.avatar, isUser: false, via: 'current character' };
+        }
+    }
+    return null;
+}
+
+const zoomSourceImages = new WeakMap();
+
+/** 一张头像图属于谁：{ avatarId, isUser, via }，认不出就返回 null */
+function resolveAvatar(img) {
+    if (!(img instanceof HTMLImageElement)) return null;
+    const ctx = getStContext();
+
+    if (img.id === 'avatar_load_preview') {
+        const avatarId = /** @type {HTMLInputElement|null} */ (document.getElementById('avatar_url_pole'))?.value;
+        if (avatarId && avatarId !== 'none') return { avatarId, isUser: false, via: 'editor' };
+        return null;
+    }
+
+    const zoomed = img.closest('.zoomed_avatar');
+    if (zoomed) {
+        if (zoomed.dataset.acrAvatarId) {
+            return { avatarId: zoomed.dataset.acrAvatarId, isUser: zoomed.dataset.acrIsUser === 'true', via: zoomed.dataset.acrVia || 'zoom' };
+        }
+        const parsed = parseAvatarUrl(img.getAttribute('src'), { validate: true });
+        return parsed ? { ...parsed, via: 'zoom src' } : null;
+    }
+
+    const mesEl = img.closest('.mes[mesid]');
+    if (mesEl) {
+        const mes = ctx?.chat?.[Number(mesEl.getAttribute('mesid'))];
+        if (mes) return resolveFromMessage(mes, ctx);
+    }
+
+    const charEl = img.closest('[data-chid]');
+    if (charEl) {
+        const character = ctx?.characters?.[Number(charEl.getAttribute('data-chid'))];
+        if (character?.avatar && character.avatar !== 'none') return { avatarId: character.avatar, isUser: false, via: 'list' };
+    }
+
+    const personaEl = img.closest('.avatar-container[data-avatar-id], .avatar[data-avatar-id]');
+    if (personaEl && personaEl.closest('#user_avatar_block')) {
+        return { avatarId: personaEl.getAttribute('data-avatar-id'), isUser: true, via: 'persona list' };
+    }
+
+    const parsed = parseAvatarUrl(img.getAttribute('src'), { validate: true });
+    return parsed ? { ...parsed, via: 'src' } : null;
 }
 
 function getCurrentTheme() {
@@ -90,22 +187,6 @@ function cssString(value) {
     return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ');
 }
 
-// 只匹配完整的文件名：?file=Alice.png 或 /Alice.png 结尾，不会误中 BobAlice.png
-function buildAvatarSelectors(avatarId) {
-    const selectors = [];
-    for (const form of new Set([avatarId, encodeURIComponent(avatarId)])) {
-        const value = cssString(form);
-        for (const scope of ['.avatar img', '#avatar_load_preview', '.zoomed_avatar img']) {
-            selectors.push(
-                `${scope}[src$="=${value}"]`,
-                `${scope}[src*="=${value}&"]`,
-                `${scope}[src$="/${value}"]`,
-                `${scope}[src*="/${value}?"]`,
-            );
-        }
-    }
-    return selectors.join(',\n');
-}
 
 // ======================== 后端文件操作 ========================
 
@@ -229,54 +310,54 @@ async function resizeImageToBase64(file) {
     });
 }
 
-// ======================== CSS 引擎 & 插件状态管理 ========================
+// ======================== 覆盖引擎 & 插件状态管理 ========================
 
-function applyAvatarCss() {
-    let styleTag = document.getElementById('st-avatar-bindings-style');
-    const theme = getCurrentTheme();
-    const bindings = extension_settings.avatarThemeBindings?.[theme] || {};
-    const crops = extension_settings.avatarThemeCrops?.[theme] || {};
-    let cssText = '';
-    
-    const activeImages = {};
-    const allAvatarIds = new Set([...Object.keys(bindings), ...Object.keys(crops)]);
+// 会被覆盖的头像图
+const AVATAR_IMG_SELECTOR = '.avatar img, img#avatar_load_preview, .zoomed_avatar img';
 
-    for (const avatarId of allAvatarIds) {
-        if (avatarId === 'thumbnail') continue;
-        const baseImageKey = bindings[avatarId] || avatarId;
-        let displayPath = baseImageKey;
+// 当前主题下这个头像要显示的图：剪裁图 > 绑定的图库图；没有替换就返回 null
+function getDisplayPath(avatarId, theme = getCurrentTheme()) {
+    const baseImageKey = extension_settings.avatarThemeBindings?.[theme]?.[avatarId] || avatarId;
+    const displayPath = extension_settings.avatarThemeCrops?.[theme]?.[avatarId]?.[baseImageKey] || baseImageKey;
+    return displayPath && displayPath !== avatarId ? displayPath : null;
+}
 
-        if (crops[avatarId] && crops[avatarId][baseImageKey]) {
-            displayPath = crops[avatarId][baseImageKey];
+// 覆盖写在元素自己的 style 上并加 !important：主题或角色卡用再高优先级的 CSS 规则也压不过它
+function applyAvatarOverride(img) {
+    const identity = resolveAvatar(img);
+    const displayPath = identity ? getDisplayPath(identity.avatarId) : null;
+
+    if (identity) img.dataset.acrAvatarId = identity.avatarId;
+    else delete img.dataset.acrAvatarId;
+
+    if (displayPath) {
+        const value = `url("${cssString(displayPath)}")`;
+        if (img.style.getPropertyValue('content') !== value || img.style.getPropertyPriority('content') !== 'important') {
+            img.style.setProperty('content', value, 'important');
+            img.style.setProperty('object-fit', 'cover', 'important');
         }
-
-        if (displayPath !== avatarId) {
-            activeImages[avatarId] = displayPath;
-        }
+        img.dataset.acrApplied = '1';
+    } else if (img.dataset.acrApplied) {
+        img.style.removeProperty('content');
+        img.style.removeProperty('object-fit');
+        delete img.dataset.acrApplied;
     }
-    
-    for (const [avatarId, imagePath] of Object.entries(activeImages)) {
-        if (!imagePath) continue;
+}
 
-        cssText += `
-            ${buildAvatarSelectors(avatarId)} {
-                content: url("${cssString(imagePath)}") !important;
-                object-fit: cover !important;
-            }
-        `;
-    }
+function applyAvatarOverridesIn(root) {
+    if (!(root instanceof Element)) return;
+    if (root.matches(AVATAR_IMG_SELECTOR)) applyAvatarOverride(/** @type {HTMLImageElement} */ (root));
+    root.querySelectorAll(AVATAR_IMG_SELECTOR).forEach((img) => applyAvatarOverride(/** @type {HTMLImageElement} */ (img)));
+}
 
-    if (!styleTag) {
-        styleTag = document.createElement('style');
-        styleTag.id = 'st-avatar-bindings-style';
-        document.head.appendChild(styleTag);
-    }
-    styleTag.textContent = cssText;
+// 绑定、剪裁或主题变动后，把页面上所有头像重新套一遍
+function refreshAvatarOverrides() {
+    applyAvatarOverridesIn(document.body);
 }
 
 function updatePluginState() {
     const isBtnVisible = !!extension_settings.avatarGalleryBtnVisible;
-    applyAvatarCss();
+    refreshAvatarOverrides();
     
     // 动态控制聊天消息按钮的显示与隐藏
     let btnVisibilityStyle = document.getElementById('st-avatar-btn-visibility');
@@ -329,12 +410,12 @@ async function deleteImages(pathsToDelete, avatarId, isUser) {
     }
 
     saveSettingsDebounced();
-    applyAvatarCss();
+    refreshAvatarOverrides();
 }
 
 // ======================== 图库面板 ========================
 
-async function openGallery(isUser, avatarId, originalSrc, zoomedDiv) {
+async function openGallery(isUser, avatarId, zoomedDiv) {
     if (!extension_settings.userGalleryImages) extension_settings.userGalleryImages = [];
     if (!extension_settings.charGalleryImages) extension_settings.charGalleryImages = {};
     if (!isUser && !extension_settings.charGalleryImages[avatarId]) extension_settings.charGalleryImages[avatarId] = [];
@@ -348,6 +429,7 @@ async function openGallery(isUser, avatarId, originalSrc, zoomedDiv) {
                                  <div class="menu_button menu_button_icon margin0" id="btn-alt-export" title="导出"><i class="fa-solid fa-file-export"></i></div>` : ''}
                     <div class="menu_button menu_button_icon margin0" id="btn-alt-upload" title="上传图片"><i class="fa-solid fa-upload"></i></div>
                     <div class="menu_button menu_button_icon margin0" id="btn-alt-manage" title="管理图库"><i class="fa-solid fa-trash-can"></i></div>
+                    <div class="menu_button menu_button_icon margin0" id="btn-alt-diag" title="头像诊断信息"><i class="fa-solid fa-stethoscope"></i></div>
                     <div class="menu_button margin0" id="btn-alt-delete-confirm"><i class="fa-solid fa-trash-can"></i> <span>点击删除</span></div>
                 </div>
             </div>
@@ -375,6 +457,8 @@ async function openGallery(isUser, avatarId, originalSrc, zoomedDiv) {
         const btnExport = document.getElementById('btn-alt-export');
         const inputUpload = document.getElementById('input-alt-upload');
         const inputImport = document.getElementById('input-alt-import');
+        const btnDiag = document.getElementById('btn-alt-diag');
+        if (btnDiag) btnDiag.onclick = () => showDiagnostics(zoomedDiv);
 
         function renderGrid() {
             grid.innerHTML = '';
@@ -554,7 +638,7 @@ async function openGallery(isUser, avatarId, originalSrc, zoomedDiv) {
             }
 
             saveSettingsDebounced();
-            applyAvatarCss();
+            refreshAvatarOverrides();
             
             const closeBtn = zoomedDiv.querySelector('.dragClose');
             if (closeBtn) closeBtn.click();
@@ -564,9 +648,7 @@ async function openGallery(isUser, avatarId, originalSrc, zoomedDiv) {
 
 // ======================== 注入增强控制栏及聊天按钮 ========================
 
-async function triggerNativeCropPopup(imgSrc, avatarId, isUser, zoomedDiv) {
-    if (avatarId === 'thumbnail') return toastr.error('无法获取图片');
-
+async function triggerNativeCropPopup(avatarId, isUser, zoomedDiv) {
     const theme = getCurrentTheme();
     const baseImageKey = extension_settings.avatarThemeBindings?.[theme]?.[avatarId] || avatarId;
     let sourcePath = extension_settings.avatarThemeBindings?.[theme]?.[avatarId];
@@ -586,7 +668,7 @@ async function triggerNativeCropPopup(imgSrc, avatarId, isUser, zoomedDiv) {
         return;
     }
 
-    // \u76f4\u63a5\u6301\u6709\u5f39\u7a97\u5b9e\u4f8b\uff0c\u88c1\u526a\u6846\u5efa\u597d\uff08ready\uff09\u540e\u6539\u4e3a\u62d6\u52a8\u56fe\u7247\u3001\u6eda\u8f6e\u7f29\u653e\u653e\u6162
+    // 直接持有弹窗实例，裁剪框建好（ready）后改为拖动图片、滚轮缩放放慢
     const cropPopup = new Popup('', POPUP_TYPE.CROP, '', { cropAspect: 0, cropImage: base64Original });
     const cropImage = cropPopup.cropImage;
     const tuneCropper = () => {
@@ -605,7 +687,7 @@ async function triggerNativeCropPopup(imgSrc, avatarId, isUser, zoomedDiv) {
         let filenameWithExt = cleanSrc.split('/').pop();
         const baseImageName = safeFilePart(decodeURIComponent(filenameWithExt).replace(/\.[^/.]+$/, ""), 'avatar');
         const safeThemeName = safeFilePart(theme, 'theme', 24);
-        // \u54c8\u5e0c\u6309 \u4e3b\u9898+\u5934\u50cf+\u5e95\u56fe \u8ba1\u7b97\uff1a\u540c\u4e00\u4e2a\u526a\u88c1\u4f4d\u91cd\u590d\u526a\u88c1\u6cbf\u7528\u540c\u540d\u6587\u4ef6\uff0c\u4e0d\u540c\u5934\u50cf\u4e0d\u4f1a\u649e\u540d
+        // 哈希按 主题+头像+底图 计算：同一个剪裁位重复剪裁沿用同名文件，不同头像不会撞名
         const exactFilename = `${baseImageName}_${safeThemeName}_${shortHash(`${theme}\n${avatarId}\n${baseImageKey}`)}`;
 
         if (!extension_settings.avatarThemeCrops) extension_settings.avatarThemeCrops = {};
@@ -623,7 +705,7 @@ async function triggerNativeCropPopup(imgSrc, avatarId, isUser, zoomedDiv) {
         extension_settings.avatarThemeCrops[theme][avatarId][baseImageKey] = cacheBusterPath;
         
         saveSettingsDebounced();
-        applyAvatarCss(); 
+        refreshAvatarOverrides(); 
         toastr.success('已应用并绑定至当前主题');
 
         const closeBtn = zoomedDiv.querySelector('.dragClose');
@@ -644,6 +726,134 @@ function injectChatButton(mesNode) {
     btnContainer.insertBefore(btn, btnContainer.firstChild);
 }
 
+// ======================== 放大头像的身份 ========================
+
+// 点聊天头像时（捕获阶段，早于酒馆打开放大窗）先记下它属于谁
+let pendingZoom = null;
+
+function rememberZoomSource(img) {
+    pendingZoom = { img, identity: resolveAvatar(img), at: Date.now() };
+}
+
+// 放大窗出现时，把刚才记下的身份挂到它身上；酒馆拼出的放大图网址不可信（可能是 /characters/4）
+function adoptZoomIdentity(zoomedDiv) {
+    if (zoomedDiv.dataset.acrAvatarId || zoomSourceImages.has(zoomedDiv)) return;
+    const pending = pendingZoom;
+    pendingZoom = null;
+    if (!pending || Date.now() - pending.at > 3000) return;
+    zoomSourceImages.set(zoomedDiv, pending.img);
+    if (pending.identity) {
+        zoomedDiv.dataset.acrAvatarId = pending.identity.avatarId;
+        zoomedDiv.dataset.acrIsUser = String(pending.identity.isUser);
+        zoomedDiv.dataset.acrVia = pending.identity.via;
+    }
+}
+
+// ======================== 诊断信息 ========================
+
+function shortenDataUrls(text) {
+    return String(text ?? '').replace(/data:[^"')\s]{60,}/g, (m) => `${m.slice(0, 40)}…(${m.length} chars)`);
+}
+
+async function collectDiagnostics(zoomedDiv) {
+    const ctx = getStContext();
+    const theme = getCurrentTheme();
+    const identity = zoomedDiv ? resolveAvatar(zoomedDiv.querySelector('img')) : null;
+    const sourceImg = zoomedDiv ? zoomSourceImages.get(zoomedDiv) : null;
+    const mesEl = sourceImg?.closest('.mes');
+    const mesid = mesEl?.getAttribute('mesid');
+    const mes = mesid != null ? ctx?.chat?.[Number(mesid)] : null;
+    const avatarEl = sourceImg?.closest('.avatar');
+    const wrapperEl = sourceImg?.closest('.mesAvatarWrapper');
+    const imgStyle = sourceImg ? getComputedStyle(sourceImg) : null;
+
+    let stVersion = '';
+    try {
+        const response = await fetch('/version');
+        const data = await response.json();
+        stVersion = [data.pkgVersion, data.gitBranch, data.gitRevision].filter(Boolean).join(' ');
+    } catch (e) {
+        stVersion = `获取失败: ${e.message}`;
+    }
+
+    const avatarId = identity?.avatarId;
+    return {
+        extension: EXTENSION_VERSION,
+        sillyTavern: stVersion,
+        theme,
+        resolved: identity,
+        binding: avatarId ? extension_settings.avatarThemeBindings?.[theme]?.[avatarId] ?? null : null,
+        crop: avatarId ? extension_settings.avatarThemeCrops?.[theme]?.[avatarId] ?? null : null,
+        displayPath: avatarId ? getDisplayPath(avatarId, theme) : null,
+        chatContext: {
+            characterId: ctx?.characterId ?? null,
+            groupId: ctx?.groupId ?? null,
+            characterAvatar: ctx?.characters?.[ctx?.characterId]?.avatar ?? null,
+        },
+        message: mes ? {
+            mesid,
+            name: mes.name,
+            is_user: mes.is_user,
+            is_system: mes.is_system,
+            force_avatar: shortenDataUrls(mes.force_avatar),
+            original_avatar: mes.original_avatar ?? null,
+        } : null,
+        chatImg: sourceImg ? {
+            src: shortenDataUrls(sourceImg.getAttribute('src')),
+            currentSrc: shortenDataUrls(sourceImg.currentSrc),
+            inlineStyle: shortenDataUrls(sourceImg.getAttribute('style')),
+            computedContent: shortenDataUrls(imgStyle.content),
+            display: `${imgStyle.display} / ${imgStyle.visibility} / opacity ${imgStyle.opacity}`,
+            size: `${sourceImg.clientWidth}x${sourceImg.clientHeight}`,
+        } : null,
+        avatarBackground: avatarEl ? shortenDataUrls(getComputedStyle(avatarEl).backgroundImage) : null,
+        avatarBefore: avatarEl ? shortenDataUrls(`${getComputedStyle(avatarEl, '::before').content} | ${getComputedStyle(avatarEl, '::before').backgroundImage}`) : null,
+        avatarAfter: avatarEl ? shortenDataUrls(`${getComputedStyle(avatarEl, '::after').content} | ${getComputedStyle(avatarEl, '::after').backgroundImage}`) : null,
+        wrapperBackground: wrapperEl ? shortenDataUrls(getComputedStyle(wrapperEl).backgroundImage) : null,
+        zoomImgSrc: shortenDataUrls(zoomedDiv?.querySelector('img')?.getAttribute('src')),
+        wrapperHtml: wrapperEl ? shortenDataUrls(wrapperEl.outerHTML).slice(0, 1500) : null,
+        userAgent: navigator.userAgent,
+    };
+}
+
+async function showDiagnostics(zoomedDiv) {
+    const text = JSON.stringify(await collectDiagnostics(zoomedDiv), null, 2);
+    const html = `
+        <div style="text-align:left;">
+            <h3 style="margin:0 0 8px;">头像诊断信息</h3>
+            <div style="opacity:.8; margin-bottom:8px;">截图或复制下面的内容发给开发者</div>
+            <textarea id="st-acr-diag-text" class="text_pole" readonly rows="18" style="width:100%; font-family:monospace; font-size:12px; white-space:pre;"></textarea>
+            <div class="menu_button menu_button_icon" id="st-acr-diag-copy" style="width:fit-content; margin-top:8px;"><i class="fa-solid fa-copy"></i> <span>复制</span></div>
+        </div>
+    `;
+    setTimeout(() => {
+        const area = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('st-acr-diag-text'));
+        if (area) area.value = text;
+        document.getElementById('st-acr-diag-copy')?.addEventListener('click', async () => {
+            try {
+                await navigator.clipboard.writeText(text);
+            } catch {
+                area?.select();
+                document.execCommand('copy');
+            }
+            toastr.success('已复制诊断信息');
+        });
+    }, 50);
+    await callGenericPopup(html, POPUP_TYPE.TEXT, '', { wide: true, large: true, okButton: '关闭' });
+}
+
+function createDiagButton(zoomedDiv) {
+    const diagBtn = document.createElement('div');
+    diagBtn.id = 'st-diag-btn';
+    diagBtn.className = 'fa-solid fa-stethoscope';
+    diagBtn.title = '头像诊断信息';
+    diagBtn.onclick = (e) => {
+        e.stopPropagation();
+        showDiagnostics(zoomedDiv);
+    };
+    return diagBtn;
+}
+
 function injectControlBarButtons(zoomedDiv) {
     if (zoomedDiv.querySelector('.st-avatar-injected-btns')) return;
 
@@ -658,9 +868,18 @@ function injectControlBarButtons(zoomedDiv) {
 
     const img = zoomedDiv.querySelector('img');
     if (!img) return;
-    const originalSrc = img.src;
-    const avatarId = getAvatarIdFromSrc(originalSrc);
-    const isUser = isUserAvatar(originalSrc);
+    const identity = resolveAvatar(img);
+    const closeBtnRef = controlBar.querySelector('.dragClose');
+
+    // 认不出这个头像属于谁（例如系统消息），只给诊断按钮
+    if (!identity) {
+        btnContainer.appendChild(createDiagButton(zoomedDiv));
+        if (closeBtnRef) controlBar.insertBefore(btnContainer, closeBtnRef);
+        else controlBar.appendChild(btnContainer);
+        return;
+    }
+
+    const { avatarId, isUser } = identity;
     const theme = getCurrentTheme();
 
     const cropBtn = document.createElement('div');
@@ -668,8 +887,8 @@ function injectControlBarButtons(zoomedDiv) {
     cropBtn.className = 'fa-solid fa-crop-simple';
     cropBtn.title = '剪裁头像';
     cropBtn.onclick = async (e) => {
-        e.stopPropagation(); 
-        await triggerNativeCropPopup(originalSrc, avatarId, isUser, zoomedDiv);
+        e.stopPropagation();
+        await triggerNativeCropPopup(avatarId, isUser, zoomedDiv);
     };
 
     const revertBtn = document.createElement('div');
@@ -691,7 +910,7 @@ function injectControlBarButtons(zoomedDiv) {
             await deleteFromBackend(cropPath);
             delete extension_settings.avatarThemeCrops[theme][avatarId][baseImageKey];
             saveSettingsDebounced();
-            applyAvatarCss();
+            refreshAvatarOverrides();
             toastr.success('已恢复原图');
             revertBtn.style.display = 'none';
             
@@ -706,15 +925,14 @@ function injectControlBarButtons(zoomedDiv) {
     galleryBtn.title = isUser ? '用户图库' : '角色图库';
     galleryBtn.onclick = (e) => {
         e.stopPropagation();
-        openGallery(isUser, avatarId, originalSrc, zoomedDiv);
+        openGallery(isUser, avatarId, zoomedDiv);
     };
 
     btnContainer.appendChild(revertBtn);
     btnContainer.appendChild(cropBtn);
     btnContainer.appendChild(galleryBtn);
 
-    const closeBtn = controlBar.querySelector('.dragClose');
-    if (closeBtn) controlBar.insertBefore(btnContainer, closeBtn);
+    if (closeBtnRef) controlBar.insertBefore(btnContainer, closeBtnRef);
     else controlBar.appendChild(btnContainer);
 }
 
@@ -727,7 +945,7 @@ setInterval(() => {
     const currentTheme = getCurrentTheme();
     if (currentTheme !== lastTheme) {
         lastTheme = currentTheme;
-        applyAvatarCss();
+        refreshAvatarOverrides();
     }
 }, 1000);
 
@@ -774,13 +992,21 @@ jQuery(async () => {
         // 精准找到与该快捷按钮位于同一个消息区块（.mes）内的头像 img 节点
         const avatarImg = $(this).closest('.mes').find('.mesAvatarWrapper .avatar img');
         if (avatarImg.length) {
+            rememberZoomSource(avatarImg[0]);
             // 利用 jQuery 的 trigger 方法安全触发原生点击放大事件，不受 pointer-events 干扰
             avatarImg.trigger('click');
         } else {
             toastr.warning('未能找到此消息的头像元素，请重试');
         }
     });
-    
+
+    // 捕获阶段记下被点的聊天头像属于谁，早于酒馆自己的放大处理
+    document.addEventListener('click', (e) => {
+        const avatar = e.target instanceof Element ? e.target.closest('.mes .avatar') : null;
+        const img = avatar?.querySelector('img');
+        if (img) rememberZoomSource(img);
+    }, true);
+
     // 监听原生上传动作，做配置继承清洗
     // 用捕获阶段：这时酒馆自己的 change 处理器还没跑，预览图仍是换图之前那张，不必再常驻轮询记录
     document.addEventListener('change', (e) => {
@@ -792,24 +1018,22 @@ jQuery(async () => {
 
                 if (previewImg) {
                     const src = previewImg.getAttribute('src');
-                    if (src && !src.startsWith('blob:') && !src.startsWith('data:')) {
-                        oldAvatarId = getAvatarIdFromSrc(src);
-                    }
+                    oldAvatarId = parseAvatarUrl(src)?.avatarId ?? null;
                 }
                 // 预览已是临时图（刚换过一次）时，改读角色编辑表单里记着的头像文件名
                 if (!oldAvatarId && (id === 'add_avatar_button' || id === 'character_replace_file')) {
                     oldAvatarId = document.getElementById('avatar_url_pole')?.value || null;
                 }
 
-                if (oldAvatarId && oldAvatarId !== 'thumbnail') {
+                if (oldAvatarId) {
                     let checkCount = 0;
                     const migrateInterval = setInterval(() => {
                         checkCount++;
                         if (previewImg) {
                             const currentSrc = previewImg.getAttribute('src');
                             if (currentSrc && !currentSrc.startsWith('blob:') && !currentSrc.startsWith('data:')) {
-                                const newAvatarId = getAvatarIdFromSrc(currentSrc);
-                                if (newAvatarId !== oldAvatarId && newAvatarId !== 'thumbnail') {
+                                const newAvatarId = parseAvatarUrl(currentSrc)?.avatarId;
+                                if (newAvatarId && newAvatarId !== oldAvatarId) {
                                     if (extension_settings.charGalleryImages && extension_settings.charGalleryImages[oldAvatarId]) {
                                         extension_settings.charGalleryImages[newAvatarId] = JSON.parse(JSON.stringify(extension_settings.charGalleryImages[oldAvatarId]));
                                         delete extension_settings.charGalleryImages[oldAvatarId];
@@ -836,7 +1060,7 @@ jQuery(async () => {
                                         }
                                     }
                                     saveSettingsDebounced();
-                                    applyAvatarCss();
+                                    refreshAvatarOverrides();
                                 }
                                 clearInterval(migrateInterval);
                             }
@@ -852,15 +1076,22 @@ jQuery(async () => {
 
     const observer = new MutationObserver((mutations) => {
         mutations.forEach((mutation) => {
+            // 头像 src 被改（换图、懒加载、角色卡脚本）：重新判断并套用
+            if (mutation.type === 'attributes') {
+                const target = mutation.target;
+                if (target instanceof HTMLImageElement && target.matches(AVATAR_IMG_SELECTOR)) applyAvatarOverride(target);
+                return;
+            }
+
             mutation.addedNodes.forEach((node) => {
                 if (node.nodeType === Node.ELEMENT_NODE) {
-                    // 1. 监听放大头像弹窗并注入控制条
-                    if (node.classList.contains('zoomed_avatar')) injectControlBarButtons(node);
-                    else {
-                        const zoomed = node.querySelector('.zoomed_avatar');
-                        if (zoomed) injectControlBarButtons(zoomed);
-                    }
-                    
+                    // 1. 监听放大头像弹窗：先认领身份，再注入控制条
+                    const zoomedList = node.classList.contains('zoomed_avatar') ? [node] : node.querySelectorAll('.zoomed_avatar');
+                    zoomedList.forEach((zoomed) => {
+                        adoptZoomIdentity(zoomed);
+                        injectControlBarButtons(zoomed);
+                    });
+
                     // 2. 监听新的聊天消息并注入图库管理快捷按钮
                     if (node.classList.contains('mes')) {
                         injectChatButton(node);
@@ -868,9 +1099,12 @@ jQuery(async () => {
                         const messages = node.querySelectorAll('.mes');
                         messages.forEach(injectChatButton);
                     }
+
+                    // 3. 新出现的头像套用替换
+                    applyAvatarOverridesIn(node);
                 }
             });
         });
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
 });
