@@ -3,7 +3,7 @@ import { saveSettingsDebounced, getRequestHeaders } from '../../../../script.js'
 import { callGenericPopup, Popup, POPUP_TYPE, POPUP_RESULT } from '../../../popup.js';
 import { user_avatar } from '../../../personas.js';
 
-const EXTENSION_VERSION = '1.1.1';
+const EXTENSION_VERSION = '1.2.0';
 
 // 清理旧版本的Base64体积庞大缓存
 if (extension_settings.altAvatars) delete extension_settings.altAvatars;
@@ -20,7 +20,16 @@ if (extension_settings.avatarClickZoomEnabled !== undefined) {
 }
 if (extension_settings.avatarGalleryBtnVisible === undefined) extension_settings.avatarGalleryBtnVisible = true;
 
-if (!extension_settings.userGalleryImages) extension_settings.userGalleryImages = [];
+if (!extension_settings.userGalleryByPersona) extension_settings.userGalleryByPersona = {};
+if (!extension_settings.userGalleryUnassigned) extension_settings.userGalleryUnassigned = [];
+if (!extension_settings.userAvatarRotation) extension_settings.userAvatarRotation = {};
+// 旧版所有 persona 共用一份用户图库：整份移进“未分配”区，由各 persona 自己认领
+if (Array.isArray(extension_settings.userGalleryImages)) {
+    for (const path of extension_settings.userGalleryImages) {
+        if (!extension_settings.userGalleryUnassigned.includes(path)) extension_settings.userGalleryUnassigned.push(path);
+    }
+}
+delete extension_settings.userGalleryImages;
 if (!extension_settings.charGalleryImages) extension_settings.charGalleryImages = {};
 if (!extension_settings.avatarThemeBindings) extension_settings.avatarThemeBindings = {};
 if (!extension_settings.avatarThemeCrops) extension_settings.avatarThemeCrops = {};
@@ -163,6 +172,76 @@ function getCurrentTheme() {
 
 function getBinding(theme, avatarId) {
     return extension_settings.avatarThemeBindings?.[theme]?.[avatarId] || null;
+}
+
+// 每个 persona 有自己的用户图库（不含未分配区）
+function getUserGallery(personaId) {
+    const galleries = extension_settings.userGalleryByPersona;
+    if (!galleries[personaId]) galleries[personaId] = [];
+    return galleries[personaId];
+}
+
+function getGalleryList(isUser, avatarId) {
+    if (isUser) return getUserGallery(avatarId);
+    if (!extension_settings.charGalleryImages[avatarId]) extension_settings.charGalleryImages[avatarId] = [];
+    return extension_settings.charGalleryImages[avatarId];
+}
+
+function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+// ======================== user 头像轮替 ========================
+// 轮替改的是“当前主题下这个 persona 绑哪张图”，所以画面上这个 persona 的头像会一起换。
+// 原图在轮替池里记作 personaId 本身：轮到它就是解除绑定。
+
+const ROTATION_DEFAULT_EVERY = 3;
+
+function getRotation(personaId) {
+    const all = extension_settings.userAvatarRotation;
+    if (!all[personaId]) all[personaId] = { enabled: false, all: true, pool: [], every: ROTATION_DEFAULT_EVERY, count: 0 };
+    return all[personaId];
+}
+
+// 可以勾进轮替的图：原图 + 这个 persona 自己图库里的图
+function getRotationCandidates(personaId) {
+    return [personaId, ...getUserGallery(personaId)];
+}
+
+// 实际参与轮替的图；勾过但已不在图库里的图不算
+function getRotationPool(personaId, rotation) {
+    const candidates = getRotationCandidates(personaId);
+    return rotation.all ? candidates : candidates.filter((key) => rotation.pool.includes(key));
+}
+
+// 随机换一张，不会和现在显示的那张相同
+function rotateUserAvatar(personaId, rotation) {
+    const theme = getCurrentTheme();
+    const current = getBinding(theme, personaId) || personaId;
+    const choices = getRotationPool(personaId, rotation).filter((key) => key !== current);
+    if (choices.length === 0) return;
+    const next = choices[Math.floor(Math.random() * choices.length)];
+    if (!extension_settings.avatarThemeBindings[theme]) extension_settings.avatarThemeBindings[theme] = {};
+    if (next === personaId) delete extension_settings.avatarThemeBindings[theme][personaId];
+    else extension_settings.avatarThemeBindings[theme][personaId] = next;
+    refreshAvatarOverrides();
+}
+
+// user 每发一条消息计一次数，到 N 条就换；/comment 之类发出的系统、角色消息不算
+function onMessageSent(messageId) {
+    const ctx = getStContext();
+    const mes = ctx?.chat?.[Number(messageId)];
+    if (!mes?.is_user || mes.is_system) return;
+    const personaId = resolveFromMessage(mes, ctx)?.avatarId;
+    const rotation = personaId ? extension_settings.userAvatarRotation[personaId] : null;
+    if (!rotation?.enabled) return;
+    const every = Math.max(1, Math.floor(Number(rotation.every)) || ROTATION_DEFAULT_EVERY);
+    rotation.count = (Number(rotation.count) || 0) + 1;
+    if (rotation.count >= every) {
+        rotation.count = 0;
+        rotateUserAvatar(personaId, rotation);
+    }
+    saveSettingsDebounced();
 }
 
 // ======================== 文件名 & CSS 工具 ========================
@@ -401,27 +480,35 @@ function updatePluginState() {
 // ======================== 删除及清理绑定 ========================
 
 async function deleteImages(pathsToDelete, avatarId, isUser) {
+    const doomed = new Set(pathsToDelete);
+    const keep = (p) => !doomed.has(p);
     if (isUser) {
-        extension_settings.userGalleryImages = extension_settings.userGalleryImages.filter(p => !pathsToDelete.includes(p));
+        extension_settings.userGalleryByPersona[avatarId] = getUserGallery(avatarId).filter(keep);
+        extension_settings.userGalleryUnassigned = extension_settings.userGalleryUnassigned.filter(keep);
+        for (const rotation of Object.values(extension_settings.userAvatarRotation)) {
+            if (Array.isArray(rotation?.pool)) rotation.pool = rotation.pool.filter(keep);
+        }
     } else {
-        extension_settings.charGalleryImages[avatarId] = extension_settings.charGalleryImages[avatarId].filter(p => !pathsToDelete.includes(p));
+        extension_settings.charGalleryImages[avatarId] = getGalleryList(false, avatarId).filter(keep);
     }
 
+    // 未分配区的旧图可能同时被好几个 persona 绑着，所以每个头像的绑定和剪裁都要清
     if (extension_settings.avatarThemeBindings) {
         for (const theme in extension_settings.avatarThemeBindings) {
             const bindings = extension_settings.avatarThemeBindings[theme];
-            if (pathsToDelete.includes(bindings[avatarId])) {
-                delete bindings[avatarId];
+            for (const id in bindings) {
+                if (doomed.has(bindings[id])) delete bindings[id];
             }
         }
     }
     if (extension_settings.avatarThemeCrops) {
         for (const theme in extension_settings.avatarThemeCrops) {
-            if (extension_settings.avatarThemeCrops[theme][avatarId]) {
-                for (const deletedPath of pathsToDelete) {
-                    if (extension_settings.avatarThemeCrops[theme][avatarId][deletedPath]) {
-                        deleteFromBackend(extension_settings.avatarThemeCrops[theme][avatarId][deletedPath]);
-                        delete extension_settings.avatarThemeCrops[theme][avatarId][deletedPath];
+            for (const id in extension_settings.avatarThemeCrops[theme]) {
+                const crops = extension_settings.avatarThemeCrops[theme][id];
+                for (const deletedPath of doomed) {
+                    if (crops?.[deletedPath]) {
+                        deleteFromBackend(crops[deletedPath]);
+                        delete crops[deletedPath];
                     }
                 }
             }
@@ -439,34 +526,52 @@ async function deleteImages(pathsToDelete, avatarId, isUser) {
 // ======================== 图库面板 ========================
 
 async function openGallery(isUser, avatarId, zoomedDiv) {
-    if (!extension_settings.userGalleryImages) extension_settings.userGalleryImages = [];
-    if (!extension_settings.charGalleryImages) extension_settings.charGalleryImages = {};
-    if (!isUser && !extension_settings.charGalleryImages[avatarId]) extension_settings.charGalleryImages[avatarId] = [];
-    
+    getGalleryList(isUser, avatarId);
+
+    const personaName = isUser ? getStContext()?.powerUserSettings?.personas?.[avatarId] : null;
+    const title = isUser ? `用户图库${personaName ? ` · ${escapeHtml(personaName)}` : ''}` : '角色图库';
+
     const html = `
         <div id="st-alt-avatar-panel">
             <div style="display:flex; justify-content:space-between; align-items:center; border-bottom: 1px solid var(--SmartThemeBodyColor, #555); padding-bottom: 10px;">
-                <h3 style="margin: 0;">${isUser ? '用户图库' : '角色图库'}</h3>
+                <h3 style="margin: 0;">${title}</h3>
                 <div style="display:flex; gap:10px; align-items:center;">
                     ${!isUser ? `<div class="menu_button menu_button_icon margin0" id="btn-alt-import" title="导入"><i class="fa-solid fa-file-import"></i></div>
                                  <div class="menu_button menu_button_icon margin0" id="btn-alt-export" title="导出"><i class="fa-solid fa-file-export"></i></div>` : ''}
+                    ${isUser ? `<div class="menu_button menu_button_icon margin0" id="btn-alt-rotate" title="头像轮替"><i class="fa-solid fa-shuffle"></i></div>` : ''}
                     <div class="menu_button menu_button_icon margin0" id="btn-alt-upload" title="上传图片"><i class="fa-solid fa-upload"></i></div>
                     <div class="menu_button menu_button_icon margin0" id="btn-alt-manage" title="管理图库"><i class="fa-solid fa-trash-can"></i></div>
                     <div class="menu_button menu_button_icon margin0" id="btn-alt-diag" title="头像诊断信息"><i class="fa-solid fa-stethoscope"></i></div>
                     <div class="menu_button margin0" id="btn-alt-delete-confirm"><i class="fa-solid fa-trash-can"></i> <span>点击删除</span></div>
                 </div>
             </div>
+            ${isUser ? `<div id="st-alt-rotation-bar" style="display:none;">
+                <label class="checkbox_label"><input type="checkbox" id="st-rot-enabled"><span>启用轮替</span></label>
+                <label class="checkbox_label"><input type="checkbox" id="st-rot-all"><span>全部轮换</span></label>
+                <label class="st-rot-every"><span>每发</span><input type="number" id="st-rot-every" class="text_pole" min="1" step="1"><span>条消息换一次</span></label>
+                <div class="st-rot-hint" id="st-rot-hint"></div>
+            </div>` : ''}
             <input type="file" id="input-alt-upload" style="display:none;" accept="image/*" multiple>
             <input type="file" id="input-alt-import" style="display:none;" accept=".json">
             <div class="alt-avatar-grid" id="grid-alt-avatars"></div>
+            ${isUser ? `<div id="st-alt-unassigned" style="display:none;">
+                <div class="st-alt-section-head">
+                    <span>未分配的旧图（旧版所有 persona 共用的图库）。点选后认领到这个 persona</span>
+                    <div class="menu_button margin0" id="btn-alt-claim"><i class="fa-solid fa-hand-holding"></i> <span>认领</span></div>
+                </div>
+                <div class="alt-avatar-grid" id="grid-alt-unassigned"></div>
+            </div>` : ''}
         </div>
     `;
 
     const currentBinding = getBinding(getCurrentTheme(), avatarId);
     let tempSelectedPath = currentBinding;
     let isDeleteMode = false;
+    let isRotateMode = false;
     let itemsToDelete = new Set();
-    
+    const itemsToClaim = new Set();
+    const rotation = isUser ? getRotation(avatarId) : null;
+
     const avatarNamePrefix = safeFilePart(avatarId.split('.')[0].replace(/^\d{13,}-/, ''), 'image');
 
     setTimeout(() => {
@@ -481,78 +586,213 @@ async function openGallery(isUser, avatarId, zoomedDiv) {
         const inputUpload = document.getElementById('input-alt-upload');
         const inputImport = document.getElementById('input-alt-import');
         const btnDiag = document.getElementById('btn-alt-diag');
+        const btnRotate = document.getElementById('btn-alt-rotate');
+        const rotationBar = document.getElementById('st-alt-rotation-bar');
+        const rotEnabled = /** @type {HTMLInputElement|null} */ (document.getElementById('st-rot-enabled'));
+        const rotAll = /** @type {HTMLInputElement|null} */ (document.getElementById('st-rot-all'));
+        const rotEvery = /** @type {HTMLInputElement|null} */ (document.getElementById('st-rot-every'));
+        const rotHint = document.getElementById('st-rot-hint');
+        const unassignedBox = document.getElementById('st-alt-unassigned');
+        const unassignedGrid = document.getElementById('grid-alt-unassigned');
+        const btnClaim = document.getElementById('btn-alt-claim');
         if (btnDiag) btnDiag.onclick = () => showDiagnostics(zoomedDiv);
+
+        function buildItem(src, extraClass = '') {
+            const itemDiv = document.createElement('div');
+            itemDiv.className = 'alt-avatar-item' + extraClass;
+            const img = document.createElement('img');
+            img.src = src;
+            itemDiv.appendChild(img);
+            return itemDiv;
+        }
 
         function renderGrid() {
             grid.innerHTML = '';
-            
+            const pool = rotation && (isRotateMode || rotation.enabled) ? new Set(getRotationPool(avatarId, rotation)) : null;
+            const markPool = (el, key) => { if (pool?.has(key)) el.classList.add('in-rotation'); };
+
             // 强制构造纯净的原图绝对路径，避免因为 DOM src 错乱导致的缩略图破损
             const cleanOriginalSrc = isUser ? `/User Avatars/${encodeURIComponent(avatarId)}` : `/characters/${encodeURIComponent(avatarId)}`;
-            const origDiv = document.createElement('div');
-            origDiv.className = 'alt-avatar-item original-item' + (!tempSelectedPath ? ' selected' : '');
-            origDiv.innerHTML = `<img src="${cleanOriginalSrc}" title="解除绑定 (恢复原图)" onerror="this.src='img/ai4.png'">`;
-            origDiv.onclick = () => selectAvatar(null);
+            const origDiv = buildItem(cleanOriginalSrc, ' original-item' + (!tempSelectedPath ? ' selected' : ''));
+            const origImg = origDiv.querySelector('img');
+            origImg.title = '解除绑定 (恢复原图)';
+            origImg.onerror = () => { origImg.onerror = null; origImg.src = 'img/ai4.png'; };
+            markPool(origDiv, avatarId);
+            origDiv.onclick = () => {
+                if (isRotateMode) togglePool(avatarId);
+                else selectAvatar(null);
+            };
             grid.appendChild(origDiv);
-            
-            const images = isUser ? extension_settings.userGalleryImages : extension_settings.charGalleryImages[avatarId];
-            if (images) {
-                images.forEach((path) => {
-                    const itemDiv = document.createElement('div');
-                    itemDiv.className = 'alt-avatar-item' + (tempSelectedPath === path ? ' selected' : '');
-                    if (itemsToDelete.has(path)) itemDiv.classList.add('to-delete');
-                    
-                    itemDiv.innerHTML = `<img src="${path}">`;
-                    itemDiv.onclick = (e) => {
-                        if (isDeleteMode) { 
-                            e.stopPropagation(); 
-                            toggleDeleteMark(path, itemDiv);
-                        } else { 
-                            selectAvatar(path); 
-                        }
-                    };
-                    grid.appendChild(itemDiv);
-                });
-            }
+
+            getGalleryList(isUser, avatarId).forEach((path) => {
+                const itemDiv = buildItem(path, tempSelectedPath === path ? ' selected' : '');
+                if (itemsToDelete.has(path)) itemDiv.classList.add('to-delete');
+                markPool(itemDiv, path);
+                itemDiv.onclick = (e) => {
+                    if (isDeleteMode) {
+                        e.stopPropagation();
+                        toggleMark(itemsToDelete, path, itemDiv, 'to-delete');
+                    } else if (isRotateMode) {
+                        togglePool(path);
+                    } else {
+                        selectAvatar(path);
+                    }
+                };
+                grid.appendChild(itemDiv);
+            });
+
+            renderUnassigned();
+            syncRotationBar();
         }
-        
+
+        // 旧版共用图库留下的图：每个 persona 都看得到，勾选后认领到自己图库
+        function renderUnassigned() {
+            if (!unassignedBox || !unassignedGrid) return;
+            const leftovers = extension_settings.userGalleryUnassigned;
+            unassignedBox.style.display = leftovers.length ? '' : 'none';
+            unassignedGrid.innerHTML = '';
+            leftovers.forEach((path) => {
+                const itemDiv = buildItem(path, tempSelectedPath === path ? ' selected' : '');
+                if (itemsToDelete.has(path)) itemDiv.classList.add('to-delete');
+                if (itemsToClaim.has(path)) itemDiv.classList.add('to-claim');
+                itemDiv.onclick = (e) => {
+                    if (isDeleteMode) {
+                        e.stopPropagation();
+                        toggleMark(itemsToDelete, path, itemDiv, 'to-delete');
+                    } else if (!isRotateMode) {
+                        toggleMark(itemsToClaim, path, itemDiv, 'to-claim');
+                    }
+                };
+                unassignedGrid.appendChild(itemDiv);
+            });
+            syncClaimButton();
+        }
+
+        function syncClaimButton() {
+            if (!btnClaim) return;
+            btnClaim.classList.toggle('active', itemsToClaim.size > 0);
+            btnClaim.querySelector('span').textContent = `认领 ${itemsToClaim.size} 张`;
+        }
+
+        function syncRotationBar() {
+            if (!rotation || !rotationBar) return;
+            rotationBar.style.display = isRotateMode ? '' : 'none';
+            rotEnabled.checked = !!rotation.enabled;
+            rotAll.checked = !!rotation.all;
+            if (document.activeElement !== rotEvery) rotEvery.value = String(rotation.every);
+            const count = getRotationPool(avatarId, rotation).length;
+            let hint = rotation.all
+                ? `原图和图库里的图都会轮到（共 ${count} 张）。点图片可改成只轮其中几张。`
+                : `点图片勾选要轮的图，原图也可以勾。已勾 ${count} 张。`;
+            if (count < 2) hint += '至少要两张才轮得起来。';
+            rotHint.textContent = hint;
+            btnRotate?.classList.toggle('st-rot-on', !!rotation.enabled);
+        }
+
+        // 取消“全部轮换”时，从画面上看到的“全部都勾上”开始减
+        function leaveAllMode() {
+            if (!rotation.all) return;
+            rotation.all = false;
+            rotation.pool = getRotationCandidates(avatarId);
+        }
+
+        function togglePool(key) {
+            leaveAllMode();
+            const candidates = getRotationCandidates(avatarId);
+            rotation.pool = rotation.pool.filter((k) => candidates.includes(k));
+            const index = rotation.pool.indexOf(key);
+            if (index >= 0) rotation.pool.splice(index, 1);
+            else rotation.pool.push(key);
+            saveSettingsDebounced();
+            renderGrid();
+        }
+
+        if (rotation && rotationBar) {
+            rotEnabled.onchange = () => {
+                rotation.enabled = rotEnabled.checked;
+                rotation.count = 0;
+                saveSettingsDebounced();
+                renderGrid();
+            };
+            rotAll.onchange = () => {
+                if (rotAll.checked) rotation.all = true;
+                else leaveAllMode();
+                saveSettingsDebounced();
+                renderGrid();
+            };
+            rotEvery.onchange = () => {
+                const value = Math.floor(Number(rotEvery.value));
+                rotation.every = value >= 1 ? value : ROTATION_DEFAULT_EVERY;
+                rotEvery.value = String(rotation.every);
+                saveSettingsDebounced();
+            };
+        }
+
         function selectAvatar(path) {
             if (isDeleteMode) return;
             tempSelectedPath = path;
             renderGrid();
         }
 
-        function toggleDeleteMark(path, element) {
-            if (itemsToDelete.has(path)) {
-                itemsToDelete.delete(path);
-                element.classList.remove('to-delete');
+        function toggleMark(set, path, element, className) {
+            if (set.has(path)) {
+                set.delete(path);
+                element.classList.remove(className);
             } else {
-                itemsToDelete.add(path);
-                element.classList.add('to-delete');
+                set.add(path);
+                element.classList.add(className);
             }
+            syncClaimButton();
         }
-        
+
+        // 删除模式与轮替模式互斥，按当前模式决定头部按钮
+        function syncHeader() {
+            const normal = !isDeleteMode && !isRotateMode;
+            btnUpload.style.display = normal ? 'flex' : 'none';
+            if (btnImport) btnImport.style.display = normal ? 'flex' : 'none';
+            if (btnExport) btnExport.style.display = normal ? 'flex' : 'none';
+            btnManage.style.display = isRotateMode ? 'none' : 'flex';
+            btnManage.innerHTML = isDeleteMode ? '<i class="fa-solid fa-xmark"></i>' : '<i class="fa-solid fa-trash-can"></i>';
+            btnManage.title = isDeleteMode ? '退出管理' : '管理图库';
+            if (btnRotate) {
+                btnRotate.style.display = isDeleteMode ? 'none' : 'flex';
+                btnRotate.innerHTML = isRotateMode ? '<i class="fa-solid fa-check"></i>' : '<i class="fa-solid fa-shuffle"></i>';
+                btnRotate.title = isRotateMode ? '完成' : '头像轮替';
+            }
+            btnDeleteConfirm.classList.toggle('active', isDeleteMode);
+            grid.classList.toggle('delete-mode', isDeleteMode);
+        }
+
         btnManage.onclick = () => {
             isDeleteMode = !isDeleteMode;
-            if (isDeleteMode) {
-                btnManage.innerHTML = '<i class="fa-solid fa-xmark"></i>';
-                btnManage.title = '退出管理';
-                btnUpload.style.display = 'none';
-                if(btnImport) btnImport.style.display = 'none';
-                if(btnExport) btnExport.style.display = 'none';
-                btnDeleteConfirm.classList.add('active');
-                itemsToDelete.clear();
-            } else {
-                btnManage.innerHTML = '<i class="fa-solid fa-trash-can"></i>';
-                btnManage.title = '管理图库';
-                btnUpload.style.display = 'flex';
-                if(btnImport) btnImport.style.display = 'flex';
-                if(btnExport) btnExport.style.display = 'flex';
-                btnDeleteConfirm.classList.remove('active');
-                itemsToDelete.clear();
-            }
-            grid.classList.toggle('delete-mode', isDeleteMode);
+            itemsToDelete.clear();
+            itemsToClaim.clear();
+            syncHeader();
             renderGrid();
         };
+
+        if (btnRotate) {
+            btnRotate.onclick = () => {
+                isRotateMode = !isRotateMode;
+                itemsToClaim.clear();
+                syncHeader();
+                renderGrid();
+            };
+        }
+
+        if (btnClaim) {
+            btnClaim.onclick = () => {
+                if (itemsToClaim.size === 0) return;
+                const claimed = extension_settings.userGalleryUnassigned.filter((p) => itemsToClaim.has(p));
+                extension_settings.userGalleryUnassigned = extension_settings.userGalleryUnassigned.filter((p) => !itemsToClaim.has(p));
+                const own = getUserGallery(avatarId);
+                claimed.forEach((p) => { if (!own.includes(p)) own.push(p); });
+                itemsToClaim.clear();
+                saveSettingsDebounced();
+                renderGrid();
+                toastr.success(`已认领 ${claimed.length} 张图片`);
+            };
+        }
 
         btnDeleteConfirm.onclick = async () => {
             if (itemsToDelete.size === 0) return btnManage.click();
@@ -578,8 +818,7 @@ async function openGallery(isUser, avatarId, zoomedDiv) {
                 const b64 = await resizeImageToBase64(files[i]);
                 const path = await uploadToBackend(b64, avatarNamePrefix);
                 if (path) {
-                    if (isUser) extension_settings.userGalleryImages.push(path);
-                    else extension_settings.charGalleryImages[avatarId].push(path);
+                    getGalleryList(isUser, avatarId).push(path);
                     count++;
                 }
             }
@@ -625,7 +864,7 @@ async function openGallery(isUser, avatarId, zoomedDiv) {
                         for (const b64 of data) {
                             const path = await uploadToBackend(b64, avatarNamePrefix);
                             if (path) {
-                                extension_settings.charGalleryImages[avatarId].push(path);
+                                getGalleryList(false, avatarId).push(path);
                                 count++;
                             }
                         }
@@ -1095,6 +1334,10 @@ jQuery(async () => {
             }
         }
     }, true);
+
+    // user 头像轮替：按发送的消息计数
+    const stContext = getStContext();
+    stContext?.eventSource?.on(stContext.eventTypes.MESSAGE_SENT, onMessageSent);
 
     console.log('[Avatar Gallery & Cropper] Successfully Loaded.');
 

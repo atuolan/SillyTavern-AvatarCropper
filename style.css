@@ -148,6 +148,108 @@
     display: flex !important;
 }
 
+/* ===== user 头像轮替 ===== */
+#btn-alt-rotate.st-rot-on {
+    color: #4CAF50;
+}
+
+#st-alt-rotation-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    margin-top: 10px;
+}
+
+#st-alt-rotation-bar .st-rot-every {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+#st-alt-rotation-bar .st-rot-every input {
+    width: 4.5em;
+    margin: 0;
+}
+
+#st-alt-rotation-bar .st-rot-hint {
+    flex-basis: 100%;
+    opacity: 0.75;
+    font-size: 0.9em;
+    text-align: left;
+}
+
+#st-alt-avatar-panel .alt-avatar-item.in-rotation::before {
+    content: '\f074';
+    font-family: 'Font Awesome 6 Free';
+    font-weight: 900;
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    z-index: 1;
+    width: 1.8em;
+    height: 1.8em;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.6);
+    color: #4CAF50;
+    font-size: 0.85em;
+}
+
+/* ===== 未分配的旧图 ===== */
+#st-alt-unassigned {
+    margin-top: 20px;
+    padding-top: 10px;
+    border-top: 1px solid var(--SmartThemeBodyColor, #555);
+}
+
+#st-alt-unassigned .st-alt-section-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    text-align: left;
+    opacity: 0.85;
+}
+
+#st-alt-unassigned .alt-avatar-grid {
+    max-height: 40dvh;
+}
+
+#btn-alt-claim {
+    display: none;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 5px;
+    flex-direction: row;
+    width: fit-content;
+    padding: 0 7px;
+    line-height: 1.7;
+}
+
+#btn-alt-claim.active {
+    display: flex !important;
+}
+
+#st-alt-avatar-panel .alt-avatar-item.to-claim {
+    border: 2px solid #3399ff;
+    opacity: 0.7;
+}
+
+#st-alt-avatar-panel .alt-avatar-item.to-claim::after {
+    content: '\f00c';
+    font-family: 'Font Awesome 6 Free';
+    font-weight: 900;
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    font-size: 3em;
+    color: #3399ff;
+}
+
 .zoomed_avatar, .zoomed_avatar_container {
     max-height: 80dvh !important;
 }
