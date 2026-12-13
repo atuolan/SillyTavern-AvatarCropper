@@ -1,9 +1,9 @@
-import { extension_settings } from '../../../extensions.js';
+import { extension_settings, extensionNames } from '../../../extensions.js';
 import { saveSettingsDebounced, getRequestHeaders } from '../../../../script.js';
 import { callGenericPopup, Popup, POPUP_TYPE, POPUP_RESULT } from '../../../popup.js';
 import { user_avatar } from '../../../personas.js';
 
-const EXTENSION_VERSION = '1.2.0';
+const EXTENSION_VERSION = '1.2.1';
 
 // 清理旧版本的Base64体积庞大缓存
 if (extension_settings.altAvatars) delete extension_settings.altAvatars;
@@ -165,7 +165,10 @@ function resolveAvatar(img) {
     return parsed ? { ...parsed, via: 'src' } : null;
 }
 
+// 主题名以酒馆设置为准：别的插件若也放了 id="themes" 的元素，getElementById 会拿到它的值
 function getCurrentTheme() {
+    const theme = getStContext()?.powerUserSettings?.theme;
+    if (typeof theme === 'string' && theme) return theme;
     const themeSelect = document.getElementById('themes');
     return themeSelect ? themeSelect.value : 'default';
 }
@@ -428,14 +431,25 @@ function applyAvatarOverride(img) {
 
 // 角色卡脚本、美化在新楼层渲染后改写头像的 style 会把覆盖冲掉：发现被改就抢回来。
 // 对方若也在抢同一个属性，每张图 2 秒内最多抢 20 次，避免两边无限来回卡住页面
+// 被限流时排一次补写：对方停手后（例如串流结束）最后一次改写不会留在画面上
 const REAPPLY_WINDOW_MS = 2000;
 const REAPPLY_LIMIT = 20;
 const reapplyTimes = new WeakMap();
+const trailingReapply = new WeakMap();
 
 function reapplyAfterStyleChange(img) {
     const now = Date.now();
     const recent = (reapplyTimes.get(img) || []).filter((t) => now - t < REAPPLY_WINDOW_MS);
-    if (recent.length >= REAPPLY_LIMIT) return;
+    if (recent.length >= REAPPLY_LIMIT) {
+        if (!trailingReapply.has(img)) {
+            img.dataset.acrThrottled = String(Number(img.dataset.acrThrottled || 0) + 1);
+            trailingReapply.set(img, setTimeout(() => {
+                trailingReapply.delete(img);
+                if (img.isConnected) reapplyAfterStyleChange(img);
+            }, REAPPLY_WINDOW_MS - (now - recent[0]) + 50));
+        }
+        return;
+    }
     const before = `${img.style.getPropertyValue('content')}|${img.style.getPropertyPriority('content')}`;
     applyAvatarOverride(img);
     const after = `${img.style.getPropertyValue('content')}|${img.style.getPropertyPriority('content')}`;
@@ -446,10 +460,28 @@ function reapplyAfterStyleChange(img) {
     }
 }
 
+// 一张图出错不能让同一批的其他头像跟着不套用
+function safeApply(img) {
+    try {
+        applyAvatarOverride(img);
+    } catch (e) {
+        console.error('[Avatar Gallery & Cropper] 套用头像覆盖失败', img, e);
+    }
+}
+
 function applyAvatarOverridesIn(root) {
     if (!(root instanceof Element)) return;
-    if (root.matches(AVATAR_IMG_SELECTOR)) applyAvatarOverride(/** @type {HTMLImageElement} */ (root));
-    root.querySelectorAll(AVATAR_IMG_SELECTOR).forEach((img) => applyAvatarOverride(/** @type {HTMLImageElement} */ (img)));
+    if (root.matches(AVATAR_IMG_SELECTOR)) safeApply(/** @type {HTMLImageElement} */ (root));
+    root.querySelectorAll(AVATAR_IMG_SELECTOR).forEach((img) => safeApply(/** @type {HTMLImageElement} */ (img)));
+}
+
+// 原始头像网址载入失败时，酒馆会把整个 img 换成“缺头像”图标，覆盖也跟着没了。
+// 已经套了覆盖的头像根本用不到原图，所以在捕获阶段拦下这次 error，不让酒馆移除它
+function keepOverriddenAvatarOnError(e) {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement) || !img.dataset.acrApplied || !img.matches(AVATAR_IMG_SELECTOR)) return;
+    e.stopImmediatePropagation();
+    img.dataset.acrSrcError = '1';
 }
 
 // 绑定、剪裁或主题变动后，把页面上所有头像重新套一遍
@@ -1038,11 +1070,27 @@ async function collectDiagnostics(zoomedDiv) {
         stVersion = `获取失败: ${e.message}`;
     }
 
+    // 聊天里同一条消息现在的头像（点击后可能已被别的插件换掉）
+    const liveImg = mesid != null ? document.querySelector(`#chat .mes[mesid="${mesid}"] .avatar img`) : null;
+    let topElement = null;
+    const probe = liveImg || sourceImg;
+    if (probe?.isConnected) {
+        const rect = probe.getBoundingClientRect();
+        const el = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        topElement = el ? shortenDataUrls(el.outerHTML.slice(0, 300)) : 'none (avatar not on screen)';
+    }
+
     const avatarId = identity?.avatarId;
     return {
         extension: EXTENSION_VERSION,
         sillyTavern: stVersion,
         theme,
+        themeSelect: /** @type {HTMLSelectElement|null} */ (document.getElementById('themes'))?.value ?? null,
+        themeSelectCount: document.querySelectorAll('[id="themes"]').length,
+        thirdPartyExtensions: extensionNames.filter((name) => name.startsWith('third-party/')).map((name) => {
+            const short = name.slice('third-party/'.length);
+            return extension_settings.disabledExtensions?.includes(name) ? `${short} (disabled)` : short;
+        }),
         resolved: identity,
         binding: avatarId ? extension_settings.avatarThemeBindings?.[theme]?.[avatarId] ?? null : null,
         crop: avatarId ? extension_settings.avatarThemeCrops?.[theme]?.[avatarId] ?? null : null,
@@ -1067,8 +1115,19 @@ async function collectDiagnostics(zoomedDiv) {
             computedContent: shortenDataUrls(imgStyle.content),
             display: `${imgStyle.display} / ${imgStyle.visibility} / opacity ${imgStyle.opacity}`,
             reapplied: Number(sourceImg.dataset.acrReapplied || 0),
+            throttled: Number(sourceImg.dataset.acrThrottled || 0),
+            overrideApplied: !!sourceImg.dataset.acrApplied,
+            srcError: !!sourceImg.dataset.acrSrcError,
+            stillInPage: sourceImg.isConnected,
             size: `${sourceImg.clientWidth}x${sourceImg.clientHeight}`,
         } : null,
+        liveImg: liveImg && liveImg !== sourceImg ? {
+            src: shortenDataUrls(liveImg.getAttribute('src')),
+            inlineStyle: shortenDataUrls(liveImg.getAttribute('style')),
+            overrideApplied: !!liveImg.dataset.acrApplied,
+        } : null,
+        missingAvatarIcon: mesid != null ? !!document.querySelector(`#chat .mes[mesid="${mesid}"] .missing-avatar`) : null,
+        topElementAtAvatar: topElement,
         avatarBackground: avatarEl ? shortenDataUrls(getComputedStyle(avatarEl).backgroundImage) : null,
         avatarBefore: avatarEl ? shortenDataUrls(`${getComputedStyle(avatarEl, '::before').content} | ${getComputedStyle(avatarEl, '::before').backgroundImage}`) : null,
         avatarAfter: avatarEl ? shortenDataUrls(`${getComputedStyle(avatarEl, '::after').content} | ${getComputedStyle(avatarEl, '::after').backgroundImage}`) : null,
@@ -1335,6 +1394,8 @@ jQuery(async () => {
         }
     }, true);
 
+    document.addEventListener('error', keepOverriddenAvatarOnError, true);
+
     // user 头像轮替：按发送的消息计数
     const stContext = getStContext();
     stContext?.eventSource?.on(stContext.eventTypes.MESSAGE_SENT, onMessageSent);
@@ -1347,8 +1408,12 @@ jQuery(async () => {
             if (mutation.type === 'attributes') {
                 const target = mutation.target;
                 if (target instanceof HTMLImageElement && target.matches(AVATAR_IMG_SELECTOR)) {
-                    if (mutation.attributeName === 'style') reapplyAfterStyleChange(target);
-                    else applyAvatarOverride(target);
+                    try {
+                        if (mutation.attributeName === 'style') reapplyAfterStyleChange(target);
+                        else applyAvatarOverride(target);
+                    } catch (e) {
+                        console.error('[Avatar Gallery & Cropper] 套用头像覆盖失败', target, e);
+                    }
                 }
                 return;
             }
