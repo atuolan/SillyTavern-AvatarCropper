@@ -3,7 +3,7 @@ import { saveSettingsDebounced, getRequestHeaders } from '../../../../script.js'
 import { callGenericPopup, Popup, POPUP_TYPE, POPUP_RESULT } from '../../../popup.js';
 import { user_avatar } from '../../../personas.js';
 
-const EXTENSION_VERSION = '1.2.1';
+const EXTENSION_VERSION = '1.2.2';
 
 // 清理旧版本的Base64体积庞大缓存
 if (extension_settings.altAvatars) delete extension_settings.altAvatars;

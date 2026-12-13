@@ -257,3 +257,16 @@
 .zoomed_avatar img, .zoomed_avatar_container img {
     max-height: 80dvh !important;
 }
+
+/* 高清头像脚本（桃mini 260402 Div/Canvas 版，TLE 会侦测它）把头像 img 设成透明，
+   另外叠一层 .hd-avatar-layer-div / -canvas 显示 /characters/ 原图，盖住了我们的替换。
+   这个头像有替换时，藏起叠层、让 img 显示出来；样式表 !important 胜过对方没加 !important 的行内 opacity */
+.mesAvatarWrapper:has(img[data-acr-applied]) .hd-avatar-layer-div,
+.mesAvatarWrapper:has(img[data-acr-applied]) .hd-avatar-layer-canvas {
+    display: none !important;
+}
+
+.mesAvatarWrapper:has(.hd-avatar-layer-div, .hd-avatar-layer-canvas) img[data-acr-applied],
+.mesAvatarWrapper img[data-acr-applied][data-hd-fixed="true"] {
+    opacity: 1 !important;
+}
